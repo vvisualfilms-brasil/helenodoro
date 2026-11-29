@@ -474,7 +474,11 @@ const TABS = [
   ['ajustes', '⚙️', 'Ajustes'],
 ];
 
+let lastView = null;
 function render() {
+  // A página rola dentro do <main> (a barra de abas fica presa embaixo); mantém a rolagem ao redesenhar a mesma aba.
+  const oldMain = $app.querySelector('main.view');
+  const keepScroll = oldMain && lastView === view ? oldMain.scrollTop : 0;
   const phase = store.active.timer.phase;
   const inFocus = phase === Phase.FOCUS;
   const timing = phase !== Phase.IDLE;
@@ -502,6 +506,9 @@ function render() {
           <span>${icon}</span><small>${label}</small>
         </button>`).join('')}
     </nav>`;
+  const newMain = $app.querySelector('main.view');
+  if (newMain) newMain.scrollTop = lastView === view ? keepScroll : 0;
+  lastView = view;
   paintClock();
 }
 
