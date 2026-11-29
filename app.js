@@ -5,6 +5,7 @@ import { dateKey, addDays, buildWeek, formatDuration, parseKey } from './stats.j
 import { load, save } from './storage.js';
 import * as sound from './sound.js';
 import * as focus from './focus.js';
+import { icon } from './icons.js';
 
 const $app = document.getElementById('app');
 const { Phase } = T;
@@ -17,15 +18,35 @@ let editingPlan = false;
 let alarm = null;
 let controlsTimer = null;
 let formErrors = [];
+let ask = null; // confirmação aberta: { title, text, ok, run }
+let toast = null;
+let toastTimer = null;
+let exportOpen = false; // mostra o JSON para copiar à mão
+let scrollTarget = null;
+let lastView = null;
+
+const TAG_ICON = { video: 'video', questoes: 'questoes' };
 
 const todayKey = () => dateKey(new Date());
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const persist = () => save(store);
+const pad = (n) => String(n).padStart(2, '0');
+const hhmm = (d) => `${d.getHours()}h${pad(d.getMinutes())}`;
+// Dentro do claude.ai o app roda numa moldura que não deixa baixar arquivos.
+const embedded = (() => { try { return window.self !== window.top; } catch { return true; } })();
 
 function currentDay() {
   const a = store.active;
   if (a.timer.phase !== Phase.IDLE && a.date && store.days[a.date]) return store.days[a.date];
   return store.days[todayKey()] ?? null;
+}
+
+// 12000 -> "3h20"; 3000 -> "50min"
+function shortDuration(seconds) {
+  const m = Math.round(seconds / 60);
+  const h = Math.floor(m / 60);
+  if (!h) return `${m % 60}min`;
+  return m % 60 ? `${h}h${pad(m % 60)}` : `${h}h`;
 }
 
 // ---------- Alarme ----------
@@ -42,15 +63,35 @@ function armAlarm() {
   alarm = sound.scheduleAlarm(secs, { kind, volume: store.settings.volume });
 }
 
+// ---------- Confirmação e aviso (o claude.ai bloqueia o confirm() do navegador) ----------
+
+function askConfirm(opts) {
+  ask = opts;
+  render();
+  document.getElementById('ask-cancel')?.focus();
+}
+
+function closeAsk() {
+  ask = null;
+  render();
+}
+
+function showToast(text) {
+  toast = text;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toast = null; render(); }, 3200);
+  render();
+}
+
 // ---------- Ações ----------
 
-function savePlan(form) {
+function readPlan(form) {
   const data = new FormData(form);
-  const { ok, errors, plan } = D.validatePlan({
-    blocks: data.get('blocks'),
-    focusMin: data.get('focusMin'),
-    breakMin: data.get('breakMin'),
-  });
+  return { blocks: data.get('blocks'), focusMin: data.get('focusMin'), breakMin: data.get('breakMin') };
+}
+
+function savePlan(form) {
+  const { ok, errors, plan } = D.validatePlan(readPlan(form));
   formErrors = errors;
   if (!ok) return render();
   const key = todayKey();
@@ -92,9 +133,7 @@ function togglePause() {
   if (t.phase === Phase.FOCUS) showControls();
 }
 
-function resetPhase() {
-  const t = store.active.timer;
-  if (t.phase === Phase.FOCUS && !confirm('Zerar este bloco? O tempo dele não será contado.')) return;
+function stopPhase() {
   alarm?.cancel();
   store.active.timer = T.idle();
   focus.exitFocusMode();
@@ -102,11 +141,22 @@ function resetPhase() {
   render();
 }
 
+function resetPhase() {
+  if (store.active.timer.phase !== Phase.FOCUS) return stopPhase(); // pular intervalo
+  askConfirm({
+    title: 'Zerar este bloco?',
+    text: 'O tempo dele não entra na conta do dia.',
+    ok: 'Zerar bloco',
+    run: () => { if (store.active.timer.phase === Phase.FOCUS) stopPhase(); else render(); },
+  });
+}
+
 // Fim de um bloco ou intervalo. silent = recuperando o que aconteceu com o app fechado.
 function completePhase(silent = false) {
   const t = store.active.timer;
   const day = store.days[store.active.date];
   const endedAt = t.endAt ?? Date.now();
+  ask = null;
   if (!silent) {
     navigator.vibrate?.([300, 120, 300, 120, 300]);
     // Garantia do bip: se o som agendado não tocou (celular suspendeu o áudio, página
@@ -150,17 +200,40 @@ function completePhase(silent = false) {
 function closeDay() {
   const day = currentDay();
   if (!day) return;
-  if (!confirm('Encerrar o dia agora? Os blocos que faltam ficam como não feitos.')) return;
-  alarm?.cancel();
-  store.active.timer = T.idle();
-  store.days[day.date] = D.closeDayEarly(day, Date.now());
-  focus.exitFocusMode();
-  persist();
-  render();
+  askConfirm({
+    title: 'Encerrar o dia agora?',
+    text: 'Os blocos que faltam ficam como não feitos e o relatório abre.',
+    ok: 'Encerrar o dia',
+    run: () => {
+      alarm?.cancel();
+      store.active.timer = T.idle();
+      store.days[day.date] = D.closeDayEarly(day, Date.now());
+      focus.exitFocusMode();
+      view = 'hoje';
+      persist();
+      render();
+    },
+  });
 }
 
-function exportData() {
-  const blob = new Blob([JSON.stringify(store, null, 2)], { type: 'application/json' });
+const exportJson = () => JSON.stringify(store, null, 2);
+
+function copyData() {
+  const fallback = () => {
+    exportOpen = true;
+    render();
+    const ta = document.getElementById('export-text');
+    ta?.focus();
+    ta?.select();
+  };
+  if (!navigator.clipboard?.writeText) return fallback();
+  navigator.clipboard.writeText(exportJson())
+    .then(() => showToast('Dados copiados. Cole num e-mail ou numa nota para guardar.'))
+    .catch(fallback);
+}
+
+function downloadData() {
+  const blob = new Blob([exportJson()], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = `helenodoro-${todayKey()}.json`;
@@ -176,7 +249,34 @@ function showControls() {
   }, 3500);
 }
 
-// ---------- Telas ----------
+// ---------- Pedaços de tela ----------
+
+// Um traço por bloco do dia: feito (cor da tag), o da vez e os que faltam.
+function blockTrack(day, { current = true } = {}) {
+  const done = day.sessions.filter((s) => s.completed);
+  const total = Math.max(day.plan.blocks, done.length);
+  const cells = Array.from({ length: total }, (_, i) => {
+    if (done[i]) return `<i class="${done[i].tag}"></i>`;
+    return i === done.length && current ? '<i class="now"></i>' : '<i></i>';
+  }).join('');
+  return `<div class="track" role="img" aria-label="${done.length} de ${day.plan.blocks} blocos feitos">${cells}</div>`;
+}
+
+// Relógio dentro de um anel. O anel mostra o tempo que falta.
+function dial({ ms, durationMs = 0, sub = '', kind = '' }) {
+  const text = T.formatClock(ms);
+  const ring = durationMs
+    ? `<circle class="ring-fill" id="ring" cx="50" cy="50" r="46" pathLength="100" stroke-dasharray="100" stroke-dashoffset="${(100 * (1 - ms / durationMs)).toFixed(2)}"/>`
+    : '';
+  return `
+    <div class="dial ${kind}">
+      <svg viewBox="0 0 100 100" aria-hidden="true"><circle class="ring-track" cx="50" cy="50" r="46"/>${ring}</svg>
+      <div class="dial-inner">
+        <div class="clock ${text.length > 5 ? 'long' : ''}" id="clock">${text}</div>
+        ${sub ? `<p class="dial-sub">${sub}</p>` : ''}
+      </div>
+    </div>`;
+}
 
 function tagPicker(title) {
   return `
@@ -184,45 +284,72 @@ function tagPicker(title) {
       <legend>${title}</legend>
       ${Object.entries(D.TAGS).map(([key, t]) => `
         <button type="button" class="tag ${store.active.tag === key ? 'is-on' : ''}" data-tag="${key}" data-kind="${key}" aria-pressed="${store.active.tag === key}">
-          <span class="tag-emoji">${t.emoji}</span>
-          <span><strong>${t.label}</strong><small>${t.hint}</small></span>
+          <span class="tag-ico">${icon(TAG_ICON[key])}</span>
+          <span class="tag-txt"><strong>${t.label}</strong><small>${t.hint}</small></span>
         </button>`).join('')}
     </fieldset>`;
 }
 
-function chipRow(name, values, current, unit) {
-  return values.map((v) => `
-    <button type="button" class="chip ${Number(current) === v ? 'is-on' : ''}" data-set="${name}" data-val="${v}">${v}${unit}</button>`).join('');
+const pauseBtn = (t) => `
+  <button class="btn" data-action="pause">${t.running ? `${icon('pause')}<span>Pausar</span>` : `${icon('play')}<span>Continuar</span>`}</button>`;
+
+function endInfo(t) {
+  return t.running ? `Termina às ${hhmm(new Date(t.endAt))}` : 'Pausado';
+}
+
+// ---------- Timer ----------
+
+function planSummary(plan, done = 0) {
+  const b = Math.round(Number(plan.blocks));
+  const f = Math.round(Number(plan.focusMin));
+  const br = Math.round(Number(plan.breakMin));
+  if (!(b >= 1 && f >= 1 && br >= 0)) return 'Preencha os três campos para ver o total.';
+  const left = Math.max(0, b - done);
+  if (!left) return 'Com esse número de blocos, o dia de hoje fecha ao salvar.';
+  const focusSec = left * f * 60;
+  const totalSec = focusSec + (left - 1) * br * 60;
+  const end = hhmm(new Date(Date.now() + totalSec * 1000));
+  const what = done ? `Faltam ${left} ${left === 1 ? 'bloco' : 'blocos'}: ` : '';
+  const withBreaks = br && left > 1 ? ` (${formatDuration(totalSec)} com os intervalos)` : '';
+  return `${what}<strong>${formatDuration(focusSec)} de foco</strong>${withBreaks}. Começando agora, termina por volta das <strong>${end}</strong>.`;
+}
+
+function stepField({ name, label, value, min, max, step, chips }) {
+  return `
+    <div class="plan-field">
+      <div class="plan-field-top">
+        <label for="f-${name}">${label}</label>
+        <div class="stepper">
+          <button type="button" class="step" data-step="${name}" data-delta="${-step}" aria-label="Diminuir">${icon('minus')}</button>
+          <input id="f-${name}" name="${name}" type="number" inputmode="numeric" min="${min}" max="${max}" value="${value}">
+          <button type="button" class="step" data-step="${name}" data-delta="${step}" aria-label="Aumentar">${icon('plus')}</button>
+        </div>
+      </div>
+      <div class="chips">${chips.map((v) => `
+        <button type="button" class="chip ${Number(value) === v ? 'is-on' : ''}" data-set="${name}" data-val="${v}">${v === 0 ? 'Sem' : v}</button>`).join('')}
+      </div>
+    </div>`;
 }
 
 function planForm(day) {
   const p = day?.plan ?? store.settings.defaultPlan;
   const done = day ? D.completedBlocks(day) : 0;
+  const lead = day
+    ? `Você já fez ${done} ${done === 1 ? 'bloco' : 'blocos'} hoje. O relatório abre quando o último terminar.`
+    : 'Quantos blocos você vai estudar hoje? O relatório do dia abre quando o último terminar.';
   return `
-    <section class="card">
-      <h1>${day ? 'Editar plano de hoje' : 'Plano de hoje'}</h1>
-      <p class="muted">Quantos blocos você vai estudar hoje? O relatório do dia só abre quando o último terminar.</p>
-      <form id="plan-form" novalidate>
-        <label class="field">
-          <span>Blocos de foco</span>
-          <input name="blocks" type="number" inputmode="numeric" min="${Math.max(1, done)}" max="24" value="${p.blocks}">
-        </label>
-        <div class="chips">${chipRow('blocks', [2, 3, 4, 6, 8], p.blocks, '')}</div>
-
-        <label class="field">
-          <span>Duração de cada bloco (min)</span>
-          <input name="focusMin" type="number" inputmode="numeric" min="1" max="240" value="${p.focusMin}">
-        </label>
-        <div class="chips">${chipRow('focusMin', [25, 30, 40, 50, 60], p.focusMin, ' min')}</div>
-
-        <label class="field">
-          <span>Intervalo depois de cada bloco (min)</span>
-          <input name="breakMin" type="number" inputmode="numeric" min="0" max="120" value="${p.breakMin}">
-        </label>
-        <div class="chips">${chipRow('breakMin', [5, 10, 15, 20], p.breakMin, ' min')}</div>
-
-        ${formErrors.length ? `<p class="error">${formErrors.map(esc).join('<br>')}</p>` : ''}
-        <div class="row">
+    <section class="panel">
+      <div class="page-head">
+        <h1>${day ? 'Editar o plano de hoje' : 'Plano de hoje'}</h1>
+        <p class="lead">${lead}</p>
+      </div>
+      <form id="plan-form" class="plan-form" novalidate data-done="${done}">
+        ${stepField({ name: 'blocks', label: 'Blocos de foco', value: p.blocks, min: Math.max(1, done), max: 24, step: 1, chips: [2, 3, 4, 6, 8] })}
+        ${stepField({ name: 'focusMin', label: 'Minutos de cada bloco', value: p.focusMin, min: 1, max: 240, step: 5, chips: [25, 30, 40, 50, 60] })}
+        ${stepField({ name: 'breakMin', label: 'Minutos de intervalo', value: p.breakMin, min: 0, max: 120, step: 5, chips: [0, 5, 10, 15, 20] })}
+        <p class="plan-sum" id="plan-sum" aria-live="polite">${planSummary(p, done)}</p>
+        ${formErrors.length ? `<p class="error" role="alert">${formErrors.map(esc).join('<br>')}</p>` : ''}
+        <div class="actions">
           ${day ? '<button type="button" class="btn ghost" data-action="cancel-plan">Cancelar</button>' : ''}
           <button class="btn primary" type="submit">${day ? 'Salvar plano' : 'Começar o dia'}</button>
         </div>
@@ -233,29 +360,38 @@ function planForm(day) {
 function readyStage(day) {
   const n = D.completedBlocks(day) + 1;
   const last = n === day.plan.blocks;
+  const brk = day.plan.breakMin;
+  const sub = last ? 'último bloco do dia' : brk ? `depois, ${brk} min de intervalo` : 'sem intervalo depois';
   return `
     <section class="stage">
-      <p class="eyebrow">Bloco ${n} de ${day.plan.blocks}${last ? ' · último do dia' : ''}</p>
-      <div class="clock">${T.formatClock(day.plan.focusMin * 60_000)}</div>
-      ${tagPicker('O que você vai estudar neste bloco?')}
-      <button class="btn primary big" data-action="start">▶ Iniciar bloco</button>
-      <div class="row center">
-        <button class="link" data-action="edit-plan">Editar plano de hoje</button>
+      <div class="dayline">
+        <div class="dayline-top">
+          <p><strong>Bloco ${n}</strong> de ${day.plan.blocks}</p>
+          <button class="text-btn" data-action="edit-plan">Editar plano</button>
+        </div>
+        ${blockTrack(day)}
       </div>
-      ${focus.dnd.mode() === 'guided' ? `<p class="tip">🔕 Antes de começar, ligue o <strong>Não Perturbe / Foco</strong> do celular. <button class="link" data-action="go" data-view="ajustes">Como?</button></p>` : ''}
+      ${dial({ ms: day.plan.focusMin * 60_000, sub })}
+      ${tagPicker('O que você vai estudar agora?')}
+      <button class="btn primary big" data-action="start">${icon('play')}<span>Iniciar bloco</span></button>
+      ${focus.dnd.mode() === 'guided' ? `
+        <p class="hint">${icon('bellOff')}<span>Ligue o Não Perturbe do celular antes de começar. <button class="text-btn" data-action="how-dnd">Como ligar</button></span></p>` : ''}
     </section>`;
 }
 
-function focusStage(t) {
+function focusStage(day, t) {
   const tag = D.TAGS[store.active.tag];
+  const rem = T.remainingMs(t, Date.now());
+  const n = day ? D.completedBlocks(day) + 1 : 1;
   return `
     <section class="stage immersive-stage" data-action="reveal">
-      <div class="clock giant" id="clock" aria-live="off">${T.formatClock(T.remainingMs(t, Date.now()))}</div>
+      <p class="focus-label">${icon(TAG_ICON[store.active.tag])}<span>${tag.label} · bloco ${n}${day ? ` de ${day.plan.blocks}` : ''}</span></p>
+      ${dial({ ms: rem, durationMs: t.durationMs, kind: 'dial-focus' })}
       <div class="controls">
-        <p class="muted small">${tag.emoji} ${tag.label}${t.running ? '' : ' · pausado'}</p>
-        <div class="row center">
-          <button class="btn" data-action="pause">${t.running ? '❚❚ Pausar' : '▶ Continuar'}</button>
-          <button class="btn ghost" data-action="reset">↺ Zerar</button>
+        <p class="controls-info">${endInfo(t)}</p>
+        <div class="row">
+          ${pauseBtn(t)}
+          <button class="btn ghost" data-action="reset">${icon('reset')}<span>Zerar</span></button>
         </div>
       </div>
     </section>`;
@@ -263,25 +399,34 @@ function focusStage(t) {
 
 function breakStage(day, t) {
   // De propósito sem resumo do dia aqui: o relatório só aparece no fim.
+  const rem = T.remainingMs(t, Date.now());
   return `
     <section class="stage break">
-      <p class="eyebrow">☕ Intervalo</p>
-      <div class="clock" id="clock">${T.formatClock(T.remainingMs(t, Date.now()))}</div>
-      <p class="muted">Levante, beba água, olhe para longe. Próximo: bloco ${D.completedBlocks(day) + 1} de ${day.plan.blocks}.</p>
+      <div class="dayline">
+        <div class="dayline-top">
+          <p class="with-ico">${icon('coffee')}<strong>Intervalo</strong></p>
+          <p>Próximo: bloco ${D.completedBlocks(day) + 1} de ${day.plan.blocks}</p>
+        </div>
+        ${blockTrack(day)}
+      </div>
+      ${dial({ ms: rem, durationMs: t.durationMs, kind: 'dial-break', sub: endInfo(t) })}
+      <p class="break-tip">Levante, beba água e olhe para longe da tela.</p>
       ${tagPicker('Próximo bloco')}
-      <div class="row center">
-        <button class="btn" data-action="pause">${t.running ? '❚❚ Pausar' : '▶ Continuar'}</button>
-        <button class="btn ghost" data-action="reset">Pular intervalo</button>
+      <div class="row">
+        ${pauseBtn(t)}
+        <button class="btn ghost" data-action="reset">${icon('skip')}<span>Pular intervalo</span></button>
       </div>
     </section>`;
 }
 
-function doneStage() {
+function doneStage(day) {
+  const done = D.completedBlocks(day);
   return `
-    <section class="stage">
+    <section class="stage done">
       <img class="hero-tomato" src="tomato.svg" alt="">
       <h1>Dia encerrado</h1>
-      <p class="muted">Seu relatório de hoje está pronto.</p>
+      <p class="muted">${done} de ${day.plan.blocks} blocos feitos. O relatório de hoje está pronto.</p>
+      ${blockTrack(day, { current: false })}
       <button class="btn primary big" data-action="go" data-view="hoje">Ver relatório do dia</button>
     </section>`;
 }
@@ -290,21 +435,23 @@ function timerView() {
   const day = currentDay();
   const t = store.active.timer;
   if (!day || editingPlan) return planForm(day);
-  if (t.phase === Phase.FOCUS) return focusStage(t);
+  if (t.phase === Phase.FOCUS) return focusStage(day, t);
   if (t.phase === Phase.BREAK) return breakStage(day, t);
-  if (D.isDayFinished(day, todayKey())) return doneStage();
+  if (D.isDayFinished(day, todayKey())) return doneStage(day);
   return readyStage(day);
 }
 
+// ---------- Relatório do dia ----------
+
 function splitBar(video, questoes, pct) {
-  if (!video && !questoes) return '<div class="split empty"></div>';
+  if (!video && !questoes) return '<div class="split"></div><p class="note">Nenhum bloco feito neste período.</p>';
   return `
     <div class="split" role="img" aria-label="Videoaula ${pct.video}%, Questões ${pct.questoes}%">
       <span class="seg video" style="flex:${video}"></span><span class="seg questoes" style="flex:${questoes}"></span>
     </div>
     <div class="legend">
-      <span><i class="dot video"></i>🖥️ Videoaula · ${formatDuration(video)} · ${pct.video}%</span>
-      <span><i class="dot questoes"></i>📝 Questões · ${formatDuration(questoes)} · ${pct.questoes}%</span>
+      <div class="leg"><i class="dot video"></i><span>Videoaula</span><strong>${pct.video}%</strong><span class="muted">${formatDuration(video)}</span></div>
+      <div class="leg"><i class="dot questoes"></i><span>Questões</span><strong>${pct.questoes}%</strong><span class="muted">${formatDuration(questoes)}</span></div>
     </div>`;
 }
 
@@ -316,163 +463,223 @@ function reportView() {
   const tk = todayKey();
   const key = reportDate ?? currentDay()?.date ?? tk;
   const day = store.days[key];
-  const back = reportDate ? '<button class="link" data-action="back-week">← Semana</button>' : '';
+  const back = reportDate ? `<button class="text-btn" data-action="back-week">${icon('chevL')}Semana</button>` : '';
 
   if (!day) {
-    return `<section class="card">${back}<h1>Relatório do dia</h1>
-      <p class="muted">Nenhum plano ${key === tk ? 'para hoje ainda' : 'neste dia'}.</p>
-      ${key === tk ? '<button class="btn primary" data-action="go" data-view="timer">Planejar o dia</button>' : ''}</section>`;
+    return `
+      <section class="locked">
+        <div class="lock-badge">${icon('today')}</div>
+        <h1>Relatório do dia</h1>
+        <p class="muted">${key === tk ? 'Você ainda não fez o plano de hoje.' : 'Nenhum estudo registrado neste dia.'}</p>
+        ${key === tk ? '<button class="btn primary" data-action="go" data-view="timer">Planejar o dia</button>' : ''}
+      </section>`;
   }
 
   if (!D.canShowDailyReport(day, store.active.timer.phase, tk)) {
     return `
-      <section class="card locked">
-        <div class="lock">🔒</div>
+      <section class="locked">
+        <div class="lock-badge">${icon('lock')}</div>
         <h1>Relatório trancado</h1>
-        <p class="muted">O resumo do dia abre quando o último bloco planejado terminar. Até lá, foco no próximo bloco.</p>
-        <div class="row center">
-          <button class="btn primary" data-action="go" data-view="timer">Voltar ao timer</button>
-        </div>
-        <button class="link danger" data-action="close-day">Encerrar o dia agora</button>
+        <p class="muted">O resumo de hoje abre quando o último bloco planejado terminar. Feitos até agora: ${D.completedBlocks(day)} de ${day.plan.blocks}.</p>
+        ${blockTrack(day, { current: false })}
+        <button class="btn primary" data-action="go" data-view="timer">Voltar ao timer</button>
+        <button class="text-btn danger" data-action="close-day">Encerrar o dia agora</button>
       </section>`;
   }
 
   const r = D.buildDailyReport(day);
+  const done = day.sessions.filter((s) => s.completed);
   return `
-    <section class="card">
-      ${back}
-      <p class="eyebrow">${esc(longDate(key))}</p>
-      <h1>${r.endedEarly ? 'Dia encerrado' : 'Dia concluído 🍅'}</h1>
-      <div class="stats">
-        <div class="stat"><span class="num">${formatDuration(r.netSeconds)}</span><span class="lbl">horas líquidas</span></div>
-        <div class="stat"><span class="num">${r.doneBlocks}/${r.plannedBlocks}</span><span class="lbl">blocos</span></div>
-        <div class="stat"><span class="num">${r.adherence}%</span><span class="lbl">do planejado</span></div>
+    <section class="page">
+      <header class="page-head">
+        ${back}
+        <p class="eyebrow">${esc(longDate(key))}</p>
+        <h1>${r.endedEarly ? 'Dia encerrado' : 'Dia concluído'}</h1>
+      </header>
+      <div class="summary">
+        <div class="summary-main">
+          <span class="big">${formatDuration(r.netSeconds)}</span>
+          <span class="lbl">horas líquidas de estudo</span>
+        </div>
+        <dl class="facts">
+          <div><dt>Blocos</dt><dd>${r.doneBlocks} de ${r.plannedBlocks}</dd></div>
+          <div><dt>Do planejado</dt><dd>${r.adherence}%</dd></div>
+        </dl>
       </div>
-      <h2>Videoaula × Questões</h2>
-      ${splitBar(r.byTag.video, r.byTag.questoes, r.percent)}
-      <h2>Planejado × feito</h2>
-      <ul class="checklist">
-        ${r.checklist.map((c) => `
-          <li class="${c.done ? 'ok' : 'miss'}">
-            <span class="check">${c.done ? '✓' : '✕'}</span>
-            <span>Bloco ${c.index} · ${day.plan.focusMin} min</span>
-            <span class="muted">${c.done ? `${D.TAGS[c.tag].emoji} ${D.TAGS[c.tag].label}` : 'não feito'}</span>
-          </li>`).join('')}
-      </ul>
-      ${r.partialSeconds ? `<p class="muted small">Inclui ${formatDuration(r.partialSeconds)} de bloco interrompido.</p>` : ''}
+      <div class="section">
+        <h2>Videoaula × Questões</h2>
+        ${splitBar(r.byTag.video, r.byTag.questoes, r.percent)}
+      </div>
+      <div class="section">
+        <h2>Bloco a bloco</h2>
+        <ol class="timeline">
+          ${r.checklist.map((c, i) => c.done ? `
+            <li class="ok">
+              <span class="check">${icon('check')}</span>
+              <span class="tl-main"><strong>Bloco ${c.index}</strong><small>${formatDuration(c.seconds)} · terminou às ${hhmm(new Date(done[i].endedAt))}</small></span>
+              <span class="tag-pill ${c.tag}">${icon(TAG_ICON[c.tag])}${D.TAGS[c.tag].label}</span>
+            </li>` : `
+            <li class="miss">
+              <span class="check">${icon('minus')}</span>
+              <span class="tl-main"><strong>Bloco ${c.index}</strong><small>não feito</small></span>
+              <span></span>
+            </li>`).join('')}
+        </ol>
+        ${r.partialSeconds ? `<p class="note">Inclui ${formatDuration(r.partialSeconds)} de bloco interrompido.</p>` : ''}
+      </div>
     </section>`;
 }
 
-function weekChart(w) {
-  const W = 700, H = 230, top = 28, bottom = 36, left = 8;
-  const maxH = Math.max(3600, ...w.days.map((d) => d.total));
-  const scale = Math.ceil(maxH / 3600) * 3600;
-  const colW = (W - left * 2) / 7;
-  const barW = Math.min(56, colW * 0.6);
-  const plotH = H - top - bottom;
-  const y = (s) => (s / scale) * plotH;
+// ---------- Semana ----------
 
-  const bars = w.days.map((d, i) => {
-    const x = left + i * colW + (colW - barW) / 2;
-    const base = H - bottom;
-    const hv = y(d.video), hq = y(d.questoes);
-    const label = d.locked ? '🔒' : d.total ? formatDuration(d.total) : '';
-    const click = d.hasReport ? ` data-action="open-day" data-key="${d.key}" class="bar-hit"` : '';
+function weekChart(w) {
+  const tk = todayKey();
+  const top = Math.max(3600, ...w.days.map((d) => d.total));
+  const scale = Math.ceil(top / 3600) * 3600; // arredonda para a hora cheia
+  const cols = w.days.map((d) => {
+    const label = d.locked ? icon('lock') : d.total ? shortDuration(d.total) : '';
+    const attrs = d.hasReport ? `data-action="open-day" data-key="${d.key}"` : 'disabled';
+    const what = d.locked ? 'trancado até encerrar o dia' : d.future ? 'ainda não chegou' : d.total ? formatDuration(d.total) : 'sem estudo';
     return `
-      <g${click}>
-        <rect x="${x}" y="${top}" width="${barW}" height="${plotH}" rx="8" class="bar-bg"/>
-        ${hv ? `<rect x="${x}" y="${base - hv}" width="${barW}" height="${hv}" class="bar video"/>` : ''}
-        ${hq ? `<rect x="${x}" y="${base - hv - hq}" width="${barW}" height="${hq}" class="bar questoes"/>` : ''}
-        <text x="${x + barW / 2}" y="${base - hv - hq - 8}" class="bar-val" text-anchor="middle">${label}</text>
-        <text x="${x + barW / 2}" y="${H - 12}" class="bar-day ${d.key === todayKey() ? 'today' : ''}" text-anchor="middle">${d.label}</text>
-      </g>`;
+      <button class="wcol ${d.key === tk ? 'today' : ''} ${d.future ? 'future' : ''}" ${attrs} aria-label="${d.label}: ${what}">
+        <span class="wbar">
+          <span class="wval">${label}</span>
+          <span class="wstack" style="height:${(d.total / scale) * 100}%">
+            <span class="questoes" style="flex:${d.questoes}"></span><span class="video" style="flex:${d.video}"></span>
+          </span>
+        </span>
+        <span class="wday">${d.label}</span>
+      </button>`;
   }).join('');
-  return `<svg class="week-chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Horas por dia da semana">${bars}</svg>`;
+  return `<div class="wchart" role="group" aria-label="Horas líquidas por dia">${cols}</div>`;
 }
 
 function weekView() {
   const tk = todayKey();
   const ref = addDays(tk, weekOffset * 7);
   const w = buildWeek(store.days, ref, tk);
-  const fmt = (k) => parseKey(k).toLocaleDateString('pt-BR', { day: 'numeric', month: 'short' });
+  const fmt = (k) => parseKey(k).toLocaleDateString('pt-BR', { day: 'numeric', month: 'short' }).replace('.', '');
+  const name = weekOffset === 0 ? 'Esta semana' : weekOffset === -1 ? 'Semana passada' : 'Semana';
+  const notes = [];
+  if (w.bestDay) notes.push(`Melhor dia: ${esc(longDate(w.bestDay.key))}, com ${formatDuration(w.bestDay.total)}. Toque numa coluna para abrir o relatório do dia.`);
+  if (w.todayLocked) notes.push('Hoje entra na conta quando o dia for encerrado.');
   return `
-    <section class="card">
-      <div class="row between">
-        <button class="btn ghost small" data-action="week" data-dir="-1" aria-label="Semana anterior">←</button>
-        <div class="center-text"><p class="eyebrow">Semana</p><strong>${fmt(w.keys[0])} – ${fmt(w.keys[6])}</strong></div>
-        <button class="btn ghost small" data-action="week" data-dir="1" ${weekOffset >= 0 ? 'disabled' : ''} aria-label="Próxima semana">→</button>
+    <section class="page">
+      <div class="week-nav">
+        <button class="icon-btn" data-action="week" data-dir="-1" aria-label="Semana anterior">${icon('chevL')}</button>
+        <div><p class="eyebrow">${name}</p><strong>${fmt(w.keys[0])} a ${fmt(w.keys[6])}</strong></div>
+        <button class="icon-btn" data-action="week" data-dir="1" ${weekOffset >= 0 ? 'disabled' : ''} aria-label="Próxima semana">${icon('chevR')}</button>
       </div>
-      <div class="stats">
-        <div class="stat"><span class="num">${formatDuration(w.totals.total)}</span><span class="lbl">horas líquidas</span></div>
-        <div class="stat"><span class="num">${w.studiedDays}</span><span class="lbl">dias estudados</span></div>
-        <div class="stat"><span class="num">${formatDuration(w.avgPerStudiedDay)}</span><span class="lbl">média por dia</span></div>
+      <div class="summary">
+        <div class="summary-main">
+          <span class="big">${formatDuration(w.totals.total)}</span>
+          <span class="lbl">horas líquidas na semana</span>
+        </div>
+        <dl class="facts">
+          <div><dt>Dias estudados</dt><dd>${w.studiedDays}</dd></div>
+          <div><dt>Média por dia estudado</dt><dd>${formatDuration(w.avgPerStudiedDay)}</dd></div>
+        </dl>
       </div>
       ${weekChart(w)}
-      <h2>Videoaula × Questões</h2>
-      ${splitBar(w.totals.video, w.totals.questoes, w.percent)}
-      ${w.bestDay ? `<p class="muted small">Melhor dia: ${esc(longDate(w.bestDay.key))} (${formatDuration(w.bestDay.total)}). Toque numa barra para ver o relatório do dia.</p>` : ''}
-      ${w.todayLocked ? '<p class="muted small">🔒 Hoje entra na conta quando o dia for encerrado.</p>' : ''}
+      <div class="section">
+        <h2>Videoaula × Questões</h2>
+        ${splitBar(w.totals.video, w.totals.questoes, w.percent)}
+      </div>
+      ${notes.map((n) => `<p class="note">${n}</p>`).join('')}
     </section>`;
 }
+
+// ---------- Ajustes ----------
 
 function settingsView() {
   const s = store.settings;
   const p = s.defaultPlan;
   const native = focus.dnd.mode() === 'native';
   return `
-    <section class="card">
+    <section class="page">
       <h1>Ajustes</h1>
-      <h2>Plano padrão</h2>
-      <p class="muted">${p.blocks} blocos de ${p.focusMin} min com ${p.breakMin} min de intervalo. Muda ao salvar um plano do dia.</p>
 
-      <h2>Som</h2>
-      <label class="field">
-        <span>Volume do bip</span>
-        <input type="range" min="0" max="1" step="0.05" value="${s.volume}" data-setting="volume">
-      </label>
-      <div class="row">
-        <button class="btn ghost small" data-action="test-beep" data-kind="focus">Fim do bloco</button>
-        <button class="btn ghost small" data-action="test-beep" data-kind="break">Fim do intervalo</button>
-        <button class="btn ghost small" data-action="test-beep" data-kind="final">Último bloco</button>
+      <div class="group">
+        <h2>Plano padrão</h2>
+        <p>${p.blocks} blocos de ${p.focusMin} min, ${p.breakMin ? `${p.breakMin} min de intervalo` : 'sem intervalo'}.</p>
+        <p class="note">Ele muda quando você salva o plano do dia.</p>
       </div>
 
-      <h2>Modo foco</h2>
-      <label class="toggle">
-        <input type="checkbox" data-setting="fullscreen" ${s.fullscreen ? 'checked' : ''}>
-        <span>Tela cheia ao iniciar o bloco</span>
-      </label>
-      <p class="muted small">Durante o bloco a tela fica acesa e só o cronômetro aparece. Vire o celular de lado para o modo mínimo.</p>
+      <div class="group">
+        <h2>Som</h2>
+        <label class="row-item" for="s-volume">${icon('volume')}<span>Volume do bip</span><output id="vol-out" for="s-volume">${Math.round(s.volume * 100)}%</output></label>
+        <input id="s-volume" type="range" min="0" max="1" step="0.05" value="${s.volume}" data-setting="volume">
+        <div class="test-row">
+          <span class="note">Ouvir:</span>
+          <button class="chip" data-action="test-beep" data-kind="focus">Fim do bloco</button>
+          <button class="chip" data-action="test-beep" data-kind="break">Fim do intervalo</button>
+          <button class="chip" data-action="test-beep" data-kind="final">Último bloco</button>
+        </div>
+      </div>
 
-      <h2>🔕 Silenciar notificações</h2>
-      ${native
-        ? '<p>O Não Perturbe liga sozinho no início de cada bloco e desliga no intervalo.</p>'
-        : `<p class="muted">Navegadores não deixam um site desligar as notificações do celular. O Helenodoro não envia nenhuma; para silenciar as dos outros apps, ligue o modo do sistema antes do bloco:</p>
-      <details><summary>iPhone</summary>
-        <ol><li>Ajustes → Foco → <strong>+</strong> → crie o foco “Estudo” e deixe só chamadas de favoritos.</li>
-        <li>Antes do bloco, abra a Central de Controle e ligue “Estudo”.</li>
-        <li>Dica: adicione o Helenodoro à Tela de Início (Compartilhar → Adicionar à Tela de Início) para abrir sem barras.</li></ol>
-      </details>
-      <details><summary>Android</summary>
-        <ol><li>Puxe a barra rápida e ligue <strong>Não perturbe</strong>.</li>
-        <li>Ou use Configurações → Bem-estar digital → <strong>Modo foco</strong> para pausar apps que distraem.</li>
-        <li>Instale o app pelo menu do Chrome → “Instalar app”.</li></ol>
-      </details>
-      <details><summary>Computador</summary>
-        <ol><li>Mac: Central de Controle → Foco. Windows: Configurações → Sistema → Foco.</li></ol>
-      </details>`}
+      <div class="group">
+        <h2>Modo foco</h2>
+        <label class="row-item" for="s-fullscreen">${icon('expand')}<span>Tela cheia ao iniciar o bloco</span>
+          <input id="s-fullscreen" class="switch" type="checkbox" role="switch" data-setting="fullscreen" ${s.fullscreen ? 'checked' : ''}>
+        </label>
+        <p class="note">Durante o bloco a tela fica acesa e só o cronômetro aparece. Com o celular de lado, sobra só o relógio.</p>
+      </div>
 
-      <h2>Dados</h2>
-      <p class="muted small">Tudo fica salvo só neste aparelho.</p>
-      <button class="btn ghost small" data-action="export">Exportar dados (JSON)</button>
+      <div class="group" id="dnd">
+        <h2>Silenciar notificações</h2>
+        ${native
+          ? '<p>O Não Perturbe liga sozinho no início de cada bloco e desliga no intervalo.</p>'
+          : `<p class="note">Navegadores não deixam um site silenciar o celular. O Helenodoro não manda notificação nenhuma; para calar os outros apps, ligue o modo do sistema antes do bloco.</p>
+        <details><summary>iPhone</summary>
+          <ol><li>Ajustes → Foco → <strong>+</strong>. Crie o foco “Estudo” e libere só as chamadas dos favoritos.</li>
+          <li>Antes do bloco, abra a Central de Controle e ligue “Estudo”.</li>
+          <li>Adicione o Helenodoro à Tela de Início (Compartilhar → Adicionar à Tela de Início) para abrir sem barras.</li></ol>
+        </details>
+        <details><summary>Android</summary>
+          <ol><li>Puxe a barra rápida e ligue <strong>Não perturbe</strong>.</li>
+          <li>Para pausar apps que distraem: Configurações → Bem-estar digital → <strong>Modo foco</strong>.</li>
+          <li>Instale o app pelo menu do Chrome → “Instalar app”.</li></ol>
+        </details>
+        <details><summary>Computador</summary>
+          <ol><li>Mac: Central de Controle → Foco.</li><li>Windows: Configurações → Sistema → Foco.</li></ol>
+        </details>`}
+      </div>
+
+      <div class="group">
+        <h2>Seus dados</h2>
+        <p class="note">Ficam só neste aparelho, neste navegador. Copie de vez em quando para ter um backup.</p>
+        <div class="row">
+          <button class="btn small" data-action="copy-data">${icon('copy')}<span>Copiar dados</span></button>
+          ${embedded ? '' : `<button class="btn ghost small" data-action="export">${icon('download')}<span>Baixar arquivo</span></button>`}
+        </div>
+        ${exportOpen ? `
+          <label class="note" for="export-text">Não deu para copiar sozinho. Selecione o texto abaixo e copie.</label>
+          <textarea id="export-text" rows="6" readonly>${esc(exportJson())}</textarea>` : ''}
+      </div>
     </section>`;
 }
 
+// ---------- Montagem ----------
+
 const TABS = [
-  ['timer', '🍅', 'Timer'],
-  ['hoje', '📋', 'Hoje'],
-  ['semana', '📊', 'Semana'],
-  ['ajustes', '⚙️', 'Ajustes'],
+  ['timer', 'tomato', 'Timer'],
+  ['hoje', 'today', 'Hoje'],
+  ['semana', 'week', 'Semana'],
+  ['ajustes', 'settings', 'Ajustes'],
 ];
+
+function sheet() {
+  return `
+    <div class="sheet-wrap" data-action="ask-cancel">
+      <div class="sheet" role="alertdialog" aria-modal="true" aria-labelledby="ask-title" aria-describedby="ask-text" data-action="noop">
+        <div><strong id="ask-title">${ask.title}</strong><p id="ask-text">${ask.text}</p></div>
+        <div class="sheet-actions">
+          <button class="btn" id="ask-cancel" data-action="ask-cancel">Cancelar</button>
+          <button class="btn danger" data-action="ask-ok">${ask.ok}</button>
+        </div>
+      </div>
+    </div>`;
+}
 
 function render() {
   const phase = store.active.timer.phase;
@@ -485,41 +692,90 @@ function render() {
   document.body.classList.toggle('paused', timing && !store.active.timer.running);
   if (!inFocus) document.body.classList.remove('show-controls');
 
+  // A página rola dentro do <main> (a barra de abas fica presa embaixo); mantém a rolagem ao redesenhar a mesma aba.
+  const oldMain = $app.querySelector('main.view');
+  const keepScroll = oldMain && lastView === view ? oldMain.scrollTop : 0;
+
   const body =
     view === 'hoje' ? reportView()
     : view === 'semana' ? weekView()
     : view === 'ajustes' ? settingsView()
     : timerView();
 
+  const date = parseKey(todayKey()).toLocaleDateString('pt-BR', { weekday: 'short', day: 'numeric', month: 'short' }).replaceAll('.', '');
+
   $app.innerHTML = `
     <header class="chrome topbar">
-      <img src="tomato.svg" alt="" width="26" height="26"><span>Helenodoro</span>
+      <img src="tomato.svg" alt="" width="28" height="28"><span class="brand">Helenodoro</span>
+      <span class="topbar-date">${date}</span>
     </header>
     <main class="view view-${view}">${body}</main>
     <nav class="chrome tabbar" aria-label="Seções">
-      ${TABS.map(([k, icon, label]) => `
-        <button data-action="go" data-view="${k}" class="${view === k ? 'is-on' : ''}" ${timing && k !== 'timer' ? 'disabled' : ''}>
-          <span>${icon}</span><small>${label}</small>
-        </button>`).join('')}
-    </nav>`;
+      <div class="tabbar-inner">
+        ${TABS.map(([k, ic, label]) => `
+          <button data-action="go" data-view="${k}" class="${view === k ? 'is-on' : ''}" ${view === k ? 'aria-current="page"' : ''} ${timing && k !== 'timer' ? 'disabled' : ''}>
+            ${icon(ic)}<small>${label}</small>
+          </button>`).join('')}
+      </div>
+    </nav>
+    ${ask ? sheet() : ''}
+    ${toast ? `<div class="toast" role="status">${esc(toast)}</div>` : ''}`;
+
+  const newMain = $app.querySelector('main.view');
+  if (newMain) newMain.scrollTop = lastView === view ? keepScroll : 0;
+  lastView = view;
+  if (scrollTarget) {
+    document.getElementById(scrollTarget)?.scrollIntoView({ block: 'start' });
+    scrollTarget = null;
+  }
   paintClock();
 }
 
 function paintClock() {
   const t = store.active.timer;
-  const el = document.getElementById('clock');
   if (t.phase === Phase.IDLE) {
     document.title = 'Helenodoro';
     return;
   }
-  const text = T.formatClock(T.remainingMs(t, Date.now()));
-  if (el && el.textContent !== text) el.textContent = text;
+  const rem = T.remainingMs(t, Date.now());
+  const text = T.formatClock(rem);
+  const el = document.getElementById('clock');
+  if (el && el.textContent !== text) {
+    el.textContent = text;
+    el.classList.toggle('long', text.length > 5);
+  }
+  const ring = document.getElementById('ring');
+  if (ring && t.durationMs) ring.setAttribute('stroke-dashoffset', (100 * (1 - rem / t.durationMs)).toFixed(2));
   document.title = `${text} · ${t.phase === Phase.FOCUS ? 'Foco' : 'Intervalo'}`;
+}
+
+// ---------- Plano: passo a passo, atalhos e resumo ao vivo ----------
+
+function refreshPlanForm(form) {
+  const sum = document.getElementById('plan-sum');
+  if (sum) sum.innerHTML = planSummary(readPlan(form), Number(form.dataset.done) || 0);
+  form.querySelectorAll('.chip').forEach((c) => {
+    c.classList.toggle('is-on', Number(form.elements[c.dataset.set].value) === Number(c.dataset.val));
+  });
+}
+
+function stepInput(btn) {
+  const input = btn.form?.elements[btn.dataset.step];
+  if (!input) return;
+  const delta = Number(btn.dataset.delta);
+  const v = Number(input.value) || 0;
+  // Minutos andam de 5 em 5 e encaixam no múltiplo de 5 mais próximo.
+  let next = Math.abs(delta) === 5 ? (delta > 0 ? Math.floor(v / 5) * 5 + 5 : Math.ceil(v / 5) * 5 - 5) : v + delta;
+  next = Math.min(Number(input.max), Math.max(Number(input.min), next));
+  input.value = next;
+  refreshPlanForm(btn.form);
 }
 
 // ---------- Eventos ----------
 
 $app.addEventListener('click', (e) => {
+  const step = e.target.closest('[data-step]');
+  if (step) return stepInput(step);
   const tagBtn = e.target.closest('[data-tag]');
   if (tagBtn) {
     store.active.tag = tagBtn.dataset.tag;
@@ -528,20 +784,28 @@ $app.addEventListener('click', (e) => {
   }
   const chip = e.target.closest('[data-set]');
   if (chip) {
-    const input = chip.form?.elements[chip.dataset.set] ?? document.querySelector(`[name="${chip.dataset.set}"]`);
-    input.value = chip.dataset.val;
-    chip.parentElement.querySelectorAll('.chip').forEach((c) => c.classList.toggle('is-on', c === chip));
+    const input = chip.form?.elements[chip.dataset.set];
+    if (input) input.value = chip.dataset.val;
+    if (chip.form) refreshPlanForm(chip.form);
     return;
+  }
+  const el = e.target.closest('[data-action]');
+  const a = el?.dataset.action;
+  if (a === 'noop') return;
+  if (a === 'ask-cancel') return closeAsk();
+  if (a === 'ask-ok') {
+    const run = ask?.run;
+    ask = null;
+    return run ? run() : render();
   }
   // Celular deitado: só o cronômetro aparece, então tocar na tela pausa/continua.
   if (document.body.classList.contains('timing') && focus.isLandscape() && e.target.closest('.stage')) {
     return togglePause();
   }
-  const el = e.target.closest('[data-action]');
   if (!el) return;
-  const a = el.dataset.action;
   if (a === 'reveal') return showControls();
   if (a === 'go') { view = el.dataset.view; reportDate = null; editingPlan = false; return render(); }
+  if (a === 'how-dnd') { view = 'ajustes'; scrollTarget = 'dnd'; return render(); }
   if (a === 'start') return startFocus();
   if (a === 'pause') return togglePause();
   if (a === 'reset') return resetPhase();
@@ -552,7 +816,8 @@ $app.addEventListener('click', (e) => {
   if (a === 'open-day') { reportDate = el.dataset.key; view = 'hoje'; return render(); }
   if (a === 'back-week') { reportDate = null; view = 'semana'; return render(); }
   if (a === 'test-beep') return sound.beepNow(el.dataset.kind, store.settings.volume);
-  if (a === 'export') return exportData();
+  if (a === 'copy-data') return copyData();
+  if (a === 'export') return downloadData();
 });
 
 $app.addEventListener('submit', (e) => {
@@ -563,9 +828,15 @@ $app.addEventListener('submit', (e) => {
 });
 
 $app.addEventListener('input', (e) => {
+  const form = e.target.closest('#plan-form');
+  if (form) return refreshPlanForm(form);
   const key = e.target.dataset.setting;
   if (!key) return;
   store.settings[key] = e.target.type === 'checkbox' ? e.target.checked : Number(e.target.value);
+  if (key === 'volume') {
+    const out = document.getElementById('vol-out');
+    if (out) out.textContent = `${Math.round(store.settings.volume * 100)}%`;
+  }
   persist();
 });
 
@@ -576,7 +847,8 @@ document.addEventListener('visibilitychange', () => {
 });
 
 document.addEventListener('keydown', (e) => {
-  if (e.target.matches('input, textarea')) return;
+  if (ask && e.key === 'Escape') return closeAsk();
+  if (ask || e.target.matches('input, textarea, button')) return;
   if (e.code === 'Space' && store.active.timer.phase !== Phase.IDLE) {
     e.preventDefault();
     togglePause();
@@ -603,6 +875,6 @@ armAlarm();
 render();
 setInterval(tick, 250);
 
-if ('serviceWorker' in navigator && location.protocol === 'https:') {
+if ('serviceWorker' in navigator && location.protocol === 'https:' && !embedded) {
   navigator.serviceWorker.register('./sw.js').catch(() => {});
 }
