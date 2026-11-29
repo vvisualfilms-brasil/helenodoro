@@ -1,7 +1,7 @@
 // Service worker: deixa o app abrir sem internet.
 // Estratégia "rede primeiro": sempre tenta a versão nova; sem rede, usa o cache.
 // Ao publicar mudanças grandes, aumente o número da versão.
-const CACHE = 'helenodoro-v3';
+const CACHE = 'helenodoro-v4';
 const SHELL = [
   './',
   './index.html',
@@ -14,6 +14,7 @@ const SHELL = [
   './stats.js',
   './sound.js',
   './focus.js',
+  './icons.js',
   './tomato.svg',
   './icon-192.png',
   './icon-512.png',

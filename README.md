@@ -8,14 +8,16 @@ Funciona no celular (instala na tela inicial) e no computador. Sem login, sem se
 
 | | |
 |---|---|
-| ⏱️ **Timer flexível** | Plano do dia com nº de blocos, minutos de foco e de intervalo (atalhos 25–60 min). Iniciar, pausar, zerar. |
+| ⏱️ **Timer flexível** | Plano do dia com nº de blocos, minutos de foco e de intervalo (botões − e + ou atalhos). O plano mostra o total de foco e a hora em que o dia termina. |
+| 🍅 **Andamento do dia** | Um traço por bloco: feitos na cor da tag, o da vez em destaque e os que faltam. O relógio fica dentro de um anel que mostra o tempo restante. |
 | 🔔 **Bip na hora exata** | Sons diferentes para fim de bloco, fim de intervalo e fim do dia. Toca mesmo com a aba em segundo plano. |
-| 🖤 **Modo foco** | Ao iniciar, só o cronômetro na tela, tela cheia e tela sempre acesa. Toque para ver os controles. |
+| 🖤 **Modo foco** | Ao iniciar, tela preta só com o cronômetro, tela cheia e tela sempre acesa. Toque para ver os controles e a hora de término. |
 | 📱 **Giro de tela** | Virou o celular de lado: cronômetro gigante em tela cheia, nada mais. |
 | 🔕 **Notificações** | O app não envia nenhuma e guia para ligar o Foco/Não Perturbe. Na versão Android nativa, liga sozinho. |
 | 🏷️ **Tags** | Videoaula (teoria) ou Questões (prática) em cada bloco; o tempo vai para a tag escolhida. |
-| 📋 **Relatório do dia** | Trancado durante blocos e intervalos. Abre ao fim do último bloco: horas líquidas, planejado × feito, % por tag. |
-| 📊 **Semana** | Barras por dia (seg–dom), total, média, dias estudados e divisão por tag. Toque num dia para ver o relatório dele. |
+| 📋 **Relatório do dia** | Trancado durante blocos e intervalos. Abre ao fim do último bloco: horas líquidas, planejado × feito, % por tag e a hora em que cada bloco terminou. |
+| 📊 **Semana** | Colunas por dia (seg–dom), total, dias estudados, média e divisão por tag. Toque num dia para ver o relatório dele. |
+| 🌓 **Claro e escuro** | Segue o tema do aparelho. O modo foco é sempre preto. |
 
 ## Estrutura
 
@@ -27,6 +29,7 @@ helenodoro/
 ├── sw.js                     (funciona offline)
 ├── tomato.svg, icon-*.png, apple-touch-icon.png   (ícone de tomate)
 ├── app.js                    (telas e eventos)
+├── icons.js                  (ícones de linha em SVG)
 ├── storage.js                (salvar no aparelho)
 ├── timer.js, day.js, stats.js   (regras de negócio puras, sem tela)
 ├── sound.js, focus.js        (som, tela cheia, Não Perturbe)
@@ -106,4 +109,5 @@ https://SEU-USUARIO.github.io/helenodoro/
 - **Notificações:** sites/PWAs não podem silenciar o sistema. Ver [NATIVO.md](NATIVO.md) para o Android nativo.
 - **iPhone com tela bloqueada:** o iOS pausa o áudio de apps web. Mantenha a tela acesa (o app já pede isso) ou o bip toca ao desbloquear.
 - **Tela cheia no iPhone:** o Safari não deixa sites entrarem em tela cheia; instalado na tela inicial, o app já abre sem barras.
-- Os dados ficam só no aparelho/navegador onde você usa. Use "Exportar dados" em Ajustes como backup.
+- Os dados ficam só no aparelho/navegador onde você usa. Use "Copiar dados" em Ajustes como backup (fora do claude.ai também aparece "Baixar arquivo").
+- Fontes (Bricolage Grotesque e Figtree) vêm do Google Fonts. Sem internet, o app usa a fonte do sistema.

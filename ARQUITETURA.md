@@ -24,6 +24,7 @@ Dependem do aparelho
   storage.js   salva tudo no localStorage do aparelho
 Tela
   app.js       telas e eventos (único arquivo que mexe no HTML)
+  icons.js     ícones de linha em SVG, sem emoji na interface
 ```
 
 A regra é: **`timer.js`, `day.js` e `stats.js` nunca importam nada de tela**. Assim as regras de negócio podem ser testadas e reaproveitadas num app nativo.
@@ -79,7 +80,14 @@ Tudo em `localStorage` na chave `helenodoro:v1`:
 }
 ```
 
-Nada sai do aparelho. Em Ajustes há "Exportar dados (JSON)" como backup.
+Nada sai do aparelho. Em Ajustes há "Copiar dados" (JSON para a área de transferência) como backup; fora do claude.ai aparece também "Baixar arquivo".
+
+## Rodando dentro do claude.ai (artefato)
+
+O artefato roda numa moldura que bloqueia `confirm()`, downloads e service worker. Por isso:
+- as confirmações (Zerar bloco, Encerrar o dia) são uma janela da própria página;
+- "Copiar dados" usa a área de transferência e, se ela falhar, mostra o JSON para copiar à mão;
+- o service worker só é registrado fora da moldura.
 
 ## Próximos passos sugeridos
 - Sincronizar entre aparelhos (login + banco, ex. Supabase/Firebase).
